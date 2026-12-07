@@ -1,0 +1,63 @@
+name: Build Droidspaces rootfs
+
+on:
+  push:
+    paths:
+      - Containerfile
+      - .github/workflows/build-rootfs.yml
+  workflow_dispatch:
+
+concurrency:
+  group: rootfs-release
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build and verify rootfs from GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP"
+          cp "$GITHUB_WORKSPACE/Containerfile" .
+          docker buildx build --platform linux/arm64 --target export --load -t droidspaces-rootfs -f Containerfile .
+          container=$(docker create droidspaces-rootfs /sbin/init)
+          date=$(date -u +%Y%m%d)
+          version="v$(docker run --rm droidspaces-rootfs /bin/cat /etc/alpine-release)"
+          file="alpine-aarch64.tar.xz"
+          docker export "$container" | xz -T0 > "$file"
+          xz -t "$file"
+          docker image inspect droidspaces-rootfs --format '{{json .Config.Labels}}' |
+            jq --arg url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$version/$file" \
+               --arg sha256 "$(sha256sum "$file" | cut -d ' ' -f 1)" \
+               --argjson size "$(stat -c %s "$file")" \
+               --arg version "$version" --arg date "$date" '
+              [{
+                author: ."droidspaces.author",
+                name: ."droidspaces.name",
+                distro: ."droidspaces.distro",
+                description: ."droidspaces.description",
+                architecture: "aarch64",
+                file: "Alpine",
+                download_url: $url,
+                sha256: $sha256,
+                size_bytes: $size,
+                version: $version,
+                build_date: $date
+              }]' > rootfs.json
+          echo "ROOTFS_VERSION=$version" >> "$GITHUB_ENV"
+          echo "ROOTFS_FILE=$file" >> "$GITHUB_ENV"
+
+      - name: Publish rootfs and index
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$ROOTFS_VERSION" \
+            "$RUNNER_TEMP/$ROOTFS_FILE" "$RUNNER_TEMP/rootfs.json" \
+            --target "$GITHUB_SHA" --title "Alpine $ROOTFS_VERSION" --latest
